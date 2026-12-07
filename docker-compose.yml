@@ -1,0 +1,98 @@
+services:
+
+  # ─────────────────────────────────────────────────────────────
+  # 1) db: Docker'ın içinde çalışan SQL Server
+  # ─────────────────────────────────────────────────────────────
+  db:
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    container_name: tasktracker-mssql
+    environment:
+      ACCEPT_EULA: "Y"                              # Microsoft lisansını kabul et (zorunlu)
+      MSSQL_SA_PASSWORD: "${DOCKER_SQL_PASSWORD}"   # Şifre .env dosyasından gelir
+    ports:
+      # SENİN_PORTUN : KUTUNUN_PORTU
+      # 1433'ü bilgisayarındaki SQLEXPRESS02 kullanıyor, çakışmasın diye dışarıya 1434 açıyoruz.
+      # SSMS ile bağlanmak için Server name: localhost,1434   (kullanıcı: sa)
+      - "1434:1433"
+    volumes:
+      # Veritabanı dosyaları bu "volume"da saklanır.
+      # Container silinse bile veriler KAYBOLMAZ.
+      - mssql_data:/var/opt/mssql
+    healthcheck:
+      # Docker her 10 saniyede bir "SQL cevap veriyor mu?" diye bakar.
+      # $$ = Docker Compose'a "bu değişkeni sen doldurma, container kendi içinde doldursun" demek.
+      test: ["CMD-SHELL", "/opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P \"$$MSSQL_SA_PASSWORD\" -C -Q \"SELECT 1\" || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+
+  # ─────────────────────────────────────────────────────────────
+  # 2) db-init: Veritabanını hazırlayan, işi bitince kapanan yardımcı
+  # ─────────────────────────────────────────────────────────────
+  db-init:
+    image: mcr.microsoft.com/mssql/server:2022-latest   # İçinde sqlcmd aracı olduğu için aynı imaj
+    container_name: tasktracker-db-init
+    depends_on:
+      db:
+        condition: service_healthy                      # SQL tamamen açılmadan başlama
+    environment:
+      SA_PW: "${DOCKER_SQL_PASSWORD}"
+    volumes:
+      # Bilgisayarındaki init.sql dosyasını container'ın içine (sadece okunur) bağla
+      - ./init.sql:/scripts/init.sql:ro
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        # set -e: herhangi bir komut hata verirse script durur ve hata koduyla çıkar
+        # (yoksa hata olsa bile "hazır ✅" yazıp 0 koduyla kapanıyordu)
+        set -e
+        echo ">> TaskTrackerDb yoksa oluşturuluyor..."
+        /opt/mssql-tools18/bin/sqlcmd -S db -U sa -P "$$SA_PW" -C -b -Q "IF DB_ID('TaskTrackerDb') IS NULL CREATE DATABASE TaskTrackerDb;"
+        # Healthcheck sadece SQL Server'a bakıyor; soğuk başlatmada TaskTrackerDb o an hâlâ
+        # açılıyor olabilir (Msg 904). Bu yüzden init.sql'i başarılı olana kadar tekrar dene:
+        # 2 saniye arayla en fazla 30 deneme (~1 dakika). init.sql tekrar çalıştırılabilir olduğu için güvenli.
+        echo ">> init.sql çalıştırılıyor (tablo + stored procedure'ler)..."
+        basarili=0
+        for i in $$(seq 1 30); do
+          if /opt/mssql-tools18/bin/sqlcmd -S db -U sa -P "$$SA_PW" -C -b -i /scripts/init.sql; then
+            basarili=1
+            break
+          fi
+          echo "   veritabanı henüz hazır değil, tekrar denenecek ($$i/30)"
+          sleep 2
+        done
+        if [ "$$basarili" != "1" ]; then
+          echo ">> HATA: init.sql 30 denemede çalıştırılamadı ❌"
+          exit 1
+        fi
+        echo ">> Veritabanı hazır ✅"
+    restart: "no"                                       # İşi bir kere yapıp kapanacak
+
+  # ─────────────────────────────────────────────────────────────
+  # 3) api: Senin TaskTracker Web API'n
+  # ─────────────────────────────────────────────────────────────
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: tasktracker-api:latest
+    container_name: tasktracker-api
+    environment:
+      ASPNETCORE_ENVIRONMENT: "Development"   # Program.cs Swagger'ı sadece Development'ta açıyor
+      ASPNETCORE_HTTP_PORTS: "8080"
+      # "Server=db" → aynı compose ağındaki "db" servisine bağlan (container adıyla bulunur)
+      # ConnectionStrings__DefaultConnection → appsettings.json'daki ConnectionStrings:DefaultConnection'ı EZER
+      ConnectionStrings__DefaultConnection: "Server=db,1433;Database=TaskTrackerDb;User Id=sa;Password=${DOCKER_SQL_PASSWORD};TrustServerCertificate=True;"
+    ports:
+      # Tarayıcıdan: http://localhost:5000/swagger
+      - "5000:8080"
+    volumes:
+      - ./logs:/app/logs
+    depends_on:
+      db-init:
+        condition: service_completed_successfully   # Veritabanı hazırlanmadan API başlamasın
+    restart: unless-stopped
+
+volumes:
+  mssql_data:
