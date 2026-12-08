@@ -17,8 +17,9 @@ if (app.Environment.IsDevelopment())
     app.UseSwagger();
     app.UseSwaggerUI();
 
-    // Kök adres (/) açılınca Swagger arayüzüne yönlendir
-    app.MapGet("/", () => Results.Redirect("/swagger"));
+    // Kök adres (/) açılınca Swagger arayüzüne yönlendir.
+    // ExcludeFromDescription: bu yönlendirme gerçek bir API endpoint'i değil, Swagger listesinde görünmesin.
+    app.MapGet("/", () => Results.Redirect("/swagger")).ExcludeFromDescription();
 }
 
 app.UseHttpsRedirection();
